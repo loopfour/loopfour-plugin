@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "loopfour": {
+      "type": "http",
+      "url": "https://mcp.loopfour.ai/mcp"
+    }
+  }
+}

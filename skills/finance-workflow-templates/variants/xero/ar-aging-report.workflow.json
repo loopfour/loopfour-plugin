@@ -1,0 +1,215 @@
+{
+  "$schema": "loopfour.workflow-export.v1",
+  "name": "AR aging report (Xero)",
+  "description": "Every Monday, ages open ERP invoices into current, 1-30, 31-60, 61-90 and 90+ day buckets (overall and by customer), saves them to financial_snapshots and posts the summary.",
+  "trigger": {
+    "type": "schedule",
+    "cron": "0 14 * * 1",
+    "timezone": "UTC"
+  },
+  "steps": [
+    {
+      "id": "settings",
+      "type": "code",
+      "name": "Load finance settings (edit these values)",
+      "config": {
+        "language": "javascript",
+        "code": "return input;\n",
+        "input": {
+          "slack_channel": "<SLACK_CHANNEL_ID>",
+          "erp": "xero",
+          "currency": "USD"
+        }
+      }
+    },
+    {
+      "id": "period",
+      "type": "code",
+      "name": "Work out the reporting period",
+      "config": {
+        "language": "javascript",
+        "code": "const lastDay = (period) => {\n  const [y, m] = period.split('-').map(Number);\n  return new Date(Date.UTC(y, m, 0)).toISOString().slice(0, 10);\n};\nconst shiftPeriod = (period, delta) => {\n  const [y, m] = period.split('-').map(Number);\n  const d = new Date(Date.UTC(y, m - 1 + delta, 1));\n  return d.toISOString().slice(0, 7);\n};\n\n// Open AR invoices -> [{id, number, customer_id, customer, email, total_cents, balance_cents, due_date, issue_date, currency}]\nconst now = input.today ? new Date(input.today + 'T00:00:00Z') : new Date();\nconst cur = now.toISOString().slice(0, 7);\nconst period = shiftPeriod(cur, Number(input.offset));\nconst start = period + '-01';\nconst end = lastDay(period);\nreturn { period, start, end, prior_period: shiftPeriod(period, -1), prior_start: shiftPeriod(period, -1) + '-01', prior_end: lastDay(shiftPeriod(period, -1)), today: now.toISOString().slice(0, 10) };\n",
+        "input": {
+          "offset": 0,
+          "today": "{{input.today}}"
+        }
+      }
+    },
+    {
+      "id": "erp_list_open_invoices",
+      "type": "action",
+      "name": "List open customer invoices in the ERP",
+      "action": "xero.listInvoices",
+      "config": {
+        "statuses": [
+          "AUTHORISED"
+        ],
+        "where": "Type==\"ACCREC\""
+      }
+    },
+    {
+      "id": "ensure_folder",
+      "type": "data_table",
+      "name": "Ensure the Finance folder",
+      "config": {
+        "operation": "ensureFolder",
+        "folderName": "Finance"
+      }
+    },
+    {
+      "id": "table_financial_snapshots",
+      "type": "data_table",
+      "name": "Ensure the financial_snapshots table",
+      "config": {
+        "operation": "ensureTable",
+        "folderId": "{{steps.ensure_folder.folderId}}",
+        "name": "financial_snapshots",
+        "description": "One row per report line per period (see financial-reporting.md in the playbook).",
+        "columns": [
+          {
+            "name": "line_key",
+            "type": "text"
+          },
+          {
+            "name": "period",
+            "type": "text"
+          },
+          {
+            "name": "period_date",
+            "type": "date"
+          },
+          {
+            "name": "report",
+            "type": "text"
+          },
+          {
+            "name": "section",
+            "type": "text"
+          },
+          {
+            "name": "account",
+            "type": "text"
+          },
+          {
+            "name": "amount",
+            "type": "number"
+          },
+          {
+            "name": "currency",
+            "type": "text"
+          },
+          {
+            "name": "source_erp",
+            "type": "text"
+          },
+          {
+            "name": "pulled_at",
+            "type": "date"
+          }
+        ]
+      }
+    },
+    {
+      "id": "find_month_customers",
+      "type": "data_table",
+      "name": "Read this month's customer aging rows",
+      "config": {
+        "operation": "find",
+        "tableId": "{{steps.table_financial_snapshots.tableId}}",
+        "limit": 1000,
+        "filter": {
+          "report": "ar_aging_customer",
+          "period": "{{steps.period.result.period}}"
+        }
+      }
+    },
+    {
+      "id": "age_invoices",
+      "type": "code",
+      "name": "Age open invoices into buckets",
+      "config": {
+        "language": "javascript",
+        "code": "const pick = (o, ...keys) => {\n  for (const k of keys) {\n    const v = k.split('.').reduce((a, p) => (a == null ? undefined : a[p]), o);\n    if (v !== undefined && v !== null && v !== '') return v;\n  }\n  return undefined;\n};\nconst cents = (v) => {\n  if (v === undefined || v === null || v === '') return 0;\n  const n = typeof v === 'number' ? v : Number(String(v).replace(/[^0-9.-]/g, ''));\n  if (!Number.isFinite(n)) throw new Error('Not a number: ' + v);\n  return Math.round(n * 100);\n};\nconst isoDate = (v) => {\n  if (v === undefined || v === null || v === '' || v === false) return null; // Odoo returns false for empty dates\n  if (typeof v === 'number') return new Date(v * 1000).toISOString().slice(0, 10);\n  const m = String(v).match(/\\/Date\\((\\d+)/);\n  if (m) return new Date(Number(m[1])).toISOString().slice(0, 10);\n  const us = String(v).match(/^(\\d{1,2})\\/(\\d{1,2})\\/(\\d{4})$/); // NetSuite SuiteQL: M/D/YYYY\n  if (us) return us[3] + '-' + us[1].padStart(2, '0') + '-' + us[2].padStart(2, '0');\n  return String(v).slice(0, 10);\n};\n// Rows of a data_table find; refuses a partial read so totals and duplicate checks stay right.\nconst rowsOf = (found, label) => {\n  if (found == null || found === '') return [];\n  if (Array.isArray(found)) return found.map((r) => r.fields || r);\n  if (found.pagination && found.pagination.hasMore) throw new Error((label || 'A table read') + ' returned more than one page; narrow its filter or raise its limit.');\n  return (found.rows || []).map((r) => r.fields || {});\n};\nconst daysBetween = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 86400000);\nconst money = (c) => (c / 100).toFixed(2);\nconst periodOf = (d) => String(d).slice(0, 7);\nfunction normalizeInvoices(erp, raw) {\n  const CONTAINERS = { quickbooks: ['QueryResponse'], xero: ['Invoices'], stripe: ['data'], netsuite: ['items'], odoo: ['records'], zuora: ['invoices', 'data'] };\n  if (!raw || typeof raw !== 'object' || !(CONTAINERS[erp] || []).some((k) => k in raw)) {\n    throw new Error('Unexpected ' + erp + ' invoice response (expected ' + (CONTAINERS[erp] || ['?']).join(' or ') + '). Check the ERP step output.');\n  }\n  const list = (paths) => {\n    const v = pick(raw, ...paths);\n    return Array.isArray(v) ? v : [];\n  };\n  switch (erp) {\n    case 'quickbooks':\n      return list(['QueryResponse.Invoice', 'Invoice', 'invoices']).map((i) => ({\n        id: String(i.Id), number: i.DocNumber || String(i.Id),\n        customer_id: pick(i, 'CustomerRef.value'), customer: pick(i, 'CustomerRef.name'),\n        email: pick(i, 'BillEmail.Address'), total_cents: cents(i.TotalAmt), balance_cents: cents(i.Balance),\n        due_date: isoDate(i.DueDate), issue_date: isoDate(i.TxnDate), currency: pick(i, 'CurrencyRef.value') || null,\n      }));\n    case 'xero':\n      return list(['Invoices', 'invoices']).filter((i) => (i.Type || 'ACCREC') === 'ACCREC').map((i) => ({\n        id: i.InvoiceID, number: i.InvoiceNumber || i.InvoiceID,\n        customer_id: pick(i, 'Contact.ContactID'), customer: pick(i, 'Contact.Name'),\n        email: pick(i, 'Contact.EmailAddress'), total_cents: cents(i.Total), balance_cents: cents(i.AmountDue),\n        due_date: isoDate(pick(i, 'DueDateString', 'DueDate')), issue_date: isoDate(pick(i, 'DateString', 'Date')),\n        currency: i.CurrencyCode || null,\n      }));\n    case 'stripe':\n      return list(['data']).map((i) => ({\n        id: i.id, number: i.number || i.id,\n        customer_id: typeof i.customer === 'object' ? pick(i, 'customer.id') : i.customer,\n        customer: i.customer_name, email: i.customer_email, total_cents: i.total, balance_cents: i.amount_remaining,\n        due_date: isoDate(i.due_date), issue_date: isoDate(i.created), currency: (i.currency || '').toUpperCase() || null,\n      }));\n    case 'netsuite':\n      return list(['items']).map((i) => ({\n        id: String(i.id), number: i.tranid || String(i.id), customer_id: String(pick(i, 'entity') || ''),\n        customer: pick(i, 'companyname', 'entityname') || null, email: pick(i, 'email') || null,\n        total_cents: cents(pick(i, 'foreigntotal', 'total')), balance_cents: cents(pick(i, 'foreignamountremaining', 'amountremaining')),\n        due_date: isoDate(i.duedate), issue_date: isoDate(i.trandate), currency: pick(i, 'currency') || null,\n      }));\n    case 'odoo':\n      return list(['records']).filter((i) => !i.move_type || i.move_type === 'out_invoice').map((i) => ({\n        id: String(i.id), number: i.name || String(i.id),\n        customer_id: Array.isArray(i.partner_id) ? String(i.partner_id[0]) : String(i.partner_id || ''),\n        customer: Array.isArray(i.partner_id) ? i.partner_id[1] : null, email: null,\n        total_cents: cents(i.amount_total), balance_cents: cents(i.amount_residual),\n        due_date: isoDate(i.invoice_date_due), issue_date: isoDate(i.invoice_date),\n        currency: Array.isArray(i.currency_id) ? i.currency_id[1] : null,\n      }));\n    case 'zuora':\n      return list(['invoices', 'data']).map((i) => ({\n        id: i.id, number: pick(i, 'invoiceNumber', 'number') || i.id, customer_id: pick(i, 'accountId', 'account_id'),\n        customer: pick(i, 'accountName') || null, email: null, total_cents: cents(pick(i, 'amount', 'total')),\n        balance_cents: cents(i.balance), due_date: isoDate(pick(i, 'dueDate', 'due_date')),\n        issue_date: isoDate(pick(i, 'invoiceDate', 'invoice_date')), currency: pick(i, 'currency') || null,\n      }));\n    default:\n      throw new Error('No invoice mapper for \"' + erp + '\". Add one: see erp-adapters.md.');\n  }\n}\n\n// Financial report -> [{group, account, amount_cents, is_total}] for QuickBooks and Xero report JSON.\nconst asOf = input.today || new Date().toISOString().slice(0, 10);\nconst period = periodOf(asOf);\nconst inv = normalizeInvoices(input.erp, input.erp_raw).filter((i) => i.balance_cents > 0);\nconst currency = String(input.currency || '').toUpperCase();\nif (!/^[A-Z]{3}$/.test(currency) || inv.some((i) => String(i.currency || '').toUpperCase() !== currency)) throw new Error('AR aging requires a known reporting currency on every invoice; convert currencies before aggregating.');\nconst bucket = (i) => { const d = i.due_date ? daysBetween(i.due_date, asOf) : 0; return d <= 0 ? 'AR current' : d <= 30 ? 'AR 1-30' : d <= 60 ? 'AR 31-60' : d <= 90 ? 'AR 61-90' : 'AR 90+'; };\nconst totals = {}; const byCustomer = {};\nfor (const i of inv) { const b = bucket(i); totals[b] = (totals[b] || 0) + i.balance_cents; const k = i.customer || i.customer_id; byCustomer[k] = byCustomer[k] || { total: 0, overdue: 0 }; byCustomer[k].total += i.balance_cents; if (b !== 'AR current') byCustomer[k].overdue += i.balance_cents; }\nconst all = Object.values(totals).reduce((a, b) => a + b, 0);\nconst rows = ['AR current', 'AR 1-30', 'AR 31-60', 'AR 61-90', 'AR 90+'].map((b) => ({ line_key: period + ':ar_aging:' + b, period, period_date: asOf, report: 'ar_aging', section: b, account: b, amount: (totals[b] || 0) / 100, currency: input.currency, source_erp: input.erp, pulled_at: asOf }));\n// Customer rows are one per customer per month; a customer that paid since the last run this month drops to 0.\nconst custRows = Object.entries(byCustomer).map(([c, v]) => ({ line_key: period + ':ar_aging_customer:' + c, period, period_date: asOf, report: 'ar_aging_customer', section: 'By customer', account: c, amount: v.total / 100, currency: input.currency, source_erp: input.erp, pulled_at: asOf }));\nconst seen = new Set(custRows.map((r) => r.line_key));\nfor (const r of rowsOf(input.month_customers, 'financial_snapshots')) if (r.line_key && !seen.has(r.line_key)) custRows.push({ ...r, amount: 0, period_date: asOf, pulled_at: asOf });\nrows.push(...custRows);\nconst top = Object.entries(byCustomer).sort((a, b) => b[1].overdue - a[1].overdue).filter(([, v]) => v.overdue > 0).slice(0, 10).map(([c, v]) => '- ' + c + ': ' + money(v.overdue) + ' overdue');\nconst overdue = all - (totals['AR current'] || 0);\nreturn { rows, total: money(all), overdue: money(overdue), pct_overdue: all ? (overdue / all * 100).toFixed(1) : '0', buckets: rows.slice(0, 5).map((r) => r.section + ': ' + r.amount).join(', '), top: top.join('\\n') || 'none' };\n",
+        "input": {
+          "erp": "{{steps.settings.result.erp}}",
+          "erp_raw": "{{steps.erp_list_open_invoices}}",
+          "currency": "{{steps.settings.result.currency}}",
+          "today": "{{steps.period.result.today}}",
+          "month_customers": "{{steps.find_month_customers}}"
+        }
+      }
+    },
+    {
+      "id": "save_aging",
+      "type": "data_table",
+      "name": "Save the aging to financial_snapshots",
+      "config": {
+        "operation": "upsertMany",
+        "tableId": "{{steps.table_financial_snapshots.tableId}}",
+        "matchKey": "line_key",
+        "rows": "{{steps.age_invoices.result.rows}}"
+      }
+    },
+    {
+      "id": "post_aging",
+      "type": "slack",
+      "action": "slack.sendMessage",
+      "name": "Post the AR aging summary",
+      "config": {
+        "action": "send_message",
+        "channel": "{{steps.settings.result.slack_channel}}",
+        "text": "AR aging: total {{steps.age_invoices.result.total}}, overdue {{steps.age_invoices.result.overdue}} ({{steps.age_invoices.result.pct_overdue}}%).\n{{steps.age_invoices.result.buckets}}\nLargest overdue balances:\n{{steps.age_invoices.result.top}}"
+      }
+    }
+  ],
+  "settings": {
+    "stages": [
+      {
+        "id": "stage_1",
+        "title": "Load settings",
+        "description": "Read the ERP and currency, and the date.",
+        "blockIds": [
+          "settings",
+          "period"
+        ]
+      },
+      {
+        "id": "stage_2",
+        "title": "Find open invoices",
+        "description": "List open invoices in the ERP.",
+        "blockIds": [
+          "erp_list_open_invoices"
+        ]
+      },
+      {
+        "id": "stage_3",
+        "title": "Age and save",
+        "description": "Bucket balances by days past due, overall and by customer, and save them for the month.",
+        "blockIds": [
+          "ensure_folder",
+          "table_financial_snapshots",
+          "find_month_customers",
+          "age_invoices",
+          "save_aging"
+        ]
+      },
+      {
+        "id": "stage_4",
+        "title": "Report",
+        "description": "Post the aging and the largest overdue customers.",
+        "blockIds": [
+          "post_aging"
+        ]
+      }
+    ]
+  },
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "today": {
+        "type": "string",
+        "description": "Optional YYYY-MM-DD to run as if it were that date (for re-runs and tests)."
+      }
+    }
+  }
+}

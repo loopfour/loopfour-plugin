@@ -1,0 +1,340 @@
+{
+  "$schema": "loopfour.workflow-export.v1",
+  "name": "Bank and card reconciliation",
+  "description": "On the 2nd of each month, reconciles last month's bank or credit card transactions (Plaid) against the ERP account, logs every unmatched item to recon_exceptions and posts a summary. Duplicate it once per account.",
+  "trigger": {
+    "type": "schedule",
+    "cron": "0 14 2 * *",
+    "timezone": "UTC"
+  },
+  "steps": [
+    {
+      "id": "settings",
+      "type": "code",
+      "name": "Load finance settings (edit these values)",
+      "config": {
+        "language": "javascript",
+        "code": "return input;\n",
+        "input": {
+          "slack_channel": "<SLACK_CHANNEL_ID>",
+          "erp": "quickbooks",
+          "erp_company_id": "<QUICKBOOKS_REALM_ID>",
+          "erp_account_id": "<ERP_BANK_OR_CARD_ACCOUNT_ID>",
+          "account_label": "Operating account",
+          "source": "bank",
+          "currency": "USD",
+          "window_days": 3,
+          "owner": "accounting@example.com"
+        }
+      }
+    },
+    {
+      "id": "period",
+      "type": "code",
+      "name": "Work out the reporting period",
+      "config": {
+        "language": "javascript",
+        "code": "const lastDay = (period) => {\n  const [y, m] = period.split('-').map(Number);\n  return new Date(Date.UTC(y, m, 0)).toISOString().slice(0, 10);\n};\nconst shiftPeriod = (period, delta) => {\n  const [y, m] = period.split('-').map(Number);\n  const d = new Date(Date.UTC(y, m - 1 + delta, 1));\n  return d.toISOString().slice(0, 7);\n};\n\n// Open AR invoices -> [{id, number, customer_id, customer, email, total_cents, balance_cents, due_date, issue_date, currency}]\nconst now = input.today ? new Date(input.today + 'T00:00:00Z') : new Date();\nconst cur = now.toISOString().slice(0, 7);\nconst period = shiftPeriod(cur, Number(input.offset));\nconst start = period + '-01';\nconst end = lastDay(period);\nreturn { period, start, end, prior_period: shiftPeriod(period, -1), prior_start: shiftPeriod(period, -1) + '-01', prior_end: lastDay(shiftPeriod(period, -1)), today: now.toISOString().slice(0, 10) };\n",
+        "input": {
+          "offset": -1,
+          "today": "{{input.today}}"
+        }
+      }
+    },
+    {
+      "id": "bank_list_transactions",
+      "type": "action",
+      "name": "List bank or card transactions from Plaid",
+      "action": "plaid.listTransactions",
+      "config": {
+        "connection": "<PLAID_CONNECTION_ID>",
+        "operation": "listTransactions",
+        "accountIds": [
+          "<PLAID_ACCOUNT_ROW_ID>"
+        ],
+        "dateMode": "absolute",
+        "startDate": "{{steps.period.result.start}}",
+        "endDate": "{{steps.period.result.end}}",
+        "status": "posted",
+        "direction": "all",
+        "limit": 5000
+      }
+    },
+    {
+      "id": "normalize_bank",
+      "type": "code",
+      "name": "Normalize bank lines",
+      "config": {
+        "language": "javascript",
+        "code": "const pick = (o, ...keys) => {\n  for (const k of keys) {\n    const v = k.split('.').reduce((a, p) => (a == null ? undefined : a[p]), o);\n    if (v !== undefined && v !== null && v !== '') return v;\n  }\n  return undefined;\n};\nconst cents = (v) => {\n  if (v === undefined || v === null || v === '') return 0;\n  const n = typeof v === 'number' ? v : Number(String(v).replace(/[^0-9.-]/g, ''));\n  if (!Number.isFinite(n)) throw new Error('Not a number: ' + v);\n  return Math.round(n * 100);\n};\nconst isoDate = (v) => {\n  if (v === undefined || v === null || v === '' || v === false) return null; // Odoo returns false for empty dates\n  if (typeof v === 'number') return new Date(v * 1000).toISOString().slice(0, 10);\n  const m = String(v).match(/\\/Date\\((\\d+)/);\n  if (m) return new Date(Number(m[1])).toISOString().slice(0, 10);\n  const us = String(v).match(/^(\\d{1,2})\\/(\\d{1,2})\\/(\\d{4})$/); // NetSuite SuiteQL: M/D/YYYY\n  if (us) return us[3] + '-' + us[1].padStart(2, '0') + '-' + us[2].padStart(2, '0');\n  return String(v).slice(0, 10);\n};\n// Rows of a data_table find; refuses a partial read so totals and duplicate checks stay right.\nfunction normalizeBankLines(raw) {\n  const list = pick(raw, 'transactions', 'data') || [];\n  return list.map((t) => ({\n    id: String(pick(t, 'id', 'transactionId', 'transaction_id')),\n    date: isoDate(pick(t, 'date', 'postedDate', 'posted_date', 'authorizedDate')),\n    amount_cents: cents(pick(t, 'amount')),\n    description: pick(t, 'name', 'merchantName', 'merchant_name', 'description') || '',\n    ref: pick(t, 'checkNumber', 'check_number', 'reference') || null,\n    account: pick(t, 'accountName', 'account_name', 'accountId', 'account_id') || null,\n  }));\n}\n\n// Match two lists of {id, date, amount_cents, ref}. Rules: ref, exact amount+date, amount within window, many-to-one.\nconst lines = normalizeBankLines(input.raw).filter((t) => t.date >= input.start && t.date <= input.end);\nreturn { lines, count: lines.length };\n",
+        "input": {
+          "raw": "{{steps.bank_list_transactions}}",
+          "start": "{{steps.period.result.start}}",
+          "end": "{{steps.period.result.end}}"
+        }
+      }
+    },
+    {
+      "id": "erp_list_gl_transactions",
+      "type": "action",
+      "name": "List the account's transactions in the ERP",
+      "action": "quickbooks.runReport",
+      "config": {
+        "realmId": "{{steps.settings.result.erp_company_id}}",
+        "reportType": "TransactionList",
+        "startDate": "{{steps.period.result.start}}",
+        "endDate": "{{steps.period.result.end}}",
+        "reportParams": {
+          "account": "{{steps.settings.result.erp_account_id}}"
+        }
+      }
+    },
+    {
+      "id": "match",
+      "type": "code",
+      "name": "Match bank lines to ERP lines",
+      "config": {
+        "language": "javascript",
+        "code": "const pick = (o, ...keys) => {\n  for (const k of keys) {\n    const v = k.split('.').reduce((a, p) => (a == null ? undefined : a[p]), o);\n    if (v !== undefined && v !== null && v !== '') return v;\n  }\n  return undefined;\n};\nconst cents = (v) => {\n  if (v === undefined || v === null || v === '') return 0;\n  const n = typeof v === 'number' ? v : Number(String(v).replace(/[^0-9.-]/g, ''));\n  if (!Number.isFinite(n)) throw new Error('Not a number: ' + v);\n  return Math.round(n * 100);\n};\nconst isoDate = (v) => {\n  if (v === undefined || v === null || v === '' || v === false) return null; // Odoo returns false for empty dates\n  if (typeof v === 'number') return new Date(v * 1000).toISOString().slice(0, 10);\n  const m = String(v).match(/\\/Date\\((\\d+)/);\n  if (m) return new Date(Number(m[1])).toISOString().slice(0, 10);\n  const us = String(v).match(/^(\\d{1,2})\\/(\\d{1,2})\\/(\\d{4})$/); // NetSuite SuiteQL: M/D/YYYY\n  if (us) return us[3] + '-' + us[1].padStart(2, '0') + '-' + us[2].padStart(2, '0');\n  return String(v).slice(0, 10);\n};\n// Rows of a data_table find; refuses a partial read so totals and duplicate checks stay right.\nconst daysBetween = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 86400000);\nconst money = (c) => (c / 100).toFixed(2);\nfunction normalizeGlLines(erp, raw) {\n  if (erp === 'quickbooks') {\n    const cols = (pick(raw, 'Columns.Column') || []).map((c) => String(c.ColType || c.ColTitle || '').toLowerCase());\n    const idx = (...names) => cols.findIndex((c) => names.some((n) => c.includes(n)));\n    const iDate = idx('date'), iAmt = idx('amount'), iMemo = idx('memo'), iName = idx('name'), iNum = idx('num', 'doc');\n    const out = [];\n    const walk = (rows) => {\n      for (const r of (rows && rows.Row) || []) {\n        if (r.Rows) walk(r.Rows);\n        else if (Array.isArray(r.ColData) && iDate >= 0 && iAmt >= 0 && r.ColData[iDate] && r.ColData[iDate].value) {\n          const cd = r.ColData;\n          out.push({\n            id: (cd[iDate].id || cd[0].id || '') + ':' + (iNum >= 0 ? cd[iNum].value : out.length),\n            date: isoDate(cd[iDate].value), amount_cents: cents(cd[iAmt].value),\n            description: [iName >= 0 ? cd[iName].value : '', iMemo >= 0 ? cd[iMemo].value : ''].filter(Boolean).join(' - '),\n            ref: iNum >= 0 ? cd[iNum].value || null : null,\n          });\n        }\n      }\n    };\n    walk(raw.Rows);\n    return out;\n  }\n  if (erp === 'netsuite') {\n    return (pick(raw, 'items') || []).map((t) => ({\n      id: String(t.id), date: isoDate(t.trandate), amount_cents: cents(pick(t, 'foreignamount', 'amount')),\n      description: pick(t, 'memo', 'entityname') || '', ref: t.tranid || null,\n    }));\n  }\n  throw new Error('No GL mapper for \"' + erp + '\". See erp-adapters.md.');\n}\n\n// Plaid normalized transactions -> same shape. Plaid via Loopfour: inflows positive, decimal strings.\nfunction matchLines(source, erp, windowDays) {\n  const usedE = new Set(), pairs = [], unmatchedS = [];\n  const free = (e) => !usedE.has(e.id);\n  const rules = [\n    (s, e) => s.ref && e.ref && String(s.ref) === String(e.ref) && s.amount_cents === e.amount_cents,\n    (s, e) => s.amount_cents === e.amount_cents && s.date === e.date,\n    (s, e) => s.amount_cents === e.amount_cents && Math.abs(daysBetween(s.date, e.date)) <= windowDays,\n  ];\n  let pending = source.slice();\n  for (const [ri, rule] of rules.entries()) {\n    const left = [];\n    for (const s of pending) {\n      const e = erp.find((x) => free(x) && rule(s, x));\n      if (e) { usedE.add(e.id); pairs.push({ source_id: s.id, erp_ids: [e.id], rule: ri + 1 }); } else left.push(s);\n    }\n    pending = left;\n  }\n  for (const s of pending) {\n    const cands = erp.filter((x) => free(x) && Math.sign(x.amount_cents) === Math.sign(s.amount_cents) && Math.abs(daysBetween(s.date, x.date)) <= windowDays).slice(0, 10);\n    let found = null;\n    for (let mask = 1; mask < 1 << cands.length && !found; mask++) {\n      let sum = 0; const pickd = [];\n      for (let i = 0; i < cands.length; i++) if (mask & (1 << i)) { sum += cands[i].amount_cents; pickd.push(cands[i]); }\n      if (sum === s.amount_cents && pickd.length > 1) found = pickd;\n    }\n    if (found) { found.forEach((x) => usedE.add(x.id)); pairs.push({ source_id: s.id, erp_ids: found.map((x) => x.id), rule: 4 }); }\n    else unmatchedS.push(s);\n  }\n  return { pairs, unmatchedSource: unmatchedS, unmatchedErp: erp.filter(free) };\n}\nconst window = Number(input.window_days || 3);\nconst source = input.source_lines;\nconst erpRaw = normalizeGlLines(input.erp, input.erp_raw);\nconst run = (sign) => matchLines(source, erpRaw.map((e) => ({ ...e, amount_cents: e.amount_cents * sign })), window);\nconst a = run(1), b = run(-1);\nconst best = a.pairs.length >= b.pairs.length ? { r: a, sign: 1 } : { r: b, sign: -1 };\nconst r = best.r;\nconst mk = (x, side, reason) => ({\n  exception_key: input.source + ':' + input.account + ':' + side + ':' + x.id, period: input.period,\n  source: input.source, account: input.account, txn_date: x.date, amount: x.amount_cents / 100,\n  currency: input.currency, description: x.description, reason,\n  suggested_action: reason === 'missing_in_erp' ? 'Record it in the ERP (journal entry, bill or payment) or explain it.' : 'Check for an outstanding item, a duplicate, or a posting to the wrong account.',\n  status: 'open', owner: input.owner,\n});\nconst exceptions = [\n  ...r.unmatchedSource.map((x) => mk(x, 'src', 'missing_in_erp')),\n  ...r.unmatchedErp.map((x) => mk(x, 'erp', 'missing_in_source')),\n];\nconst sumS = source.reduce((t, x) => t + x.amount_cents, 0);\nconst sumE = erpRaw.reduce((t, x) => t + x.amount_cents * best.sign, 0);\nconst runRow = {\n  run_key: input.source + ':' + input.account + ':' + input.period, period: input.period, source: input.source,\n  account: input.account, source_balance: sumS / 100, erp_balance: sumE / 100, difference: (sumS - sumE) / 100,\n  matched_count: r.pairs.length, unmatched_count: exceptions.length, run_at: new Date().toISOString().slice(0, 10),\n};\nreturn { exceptions, run_rows: [runRow], matched: r.pairs.length, unmatched: exceptions.length,\n  difference: money(sumS - sumE), erp_sign: best.sign, has_exceptions: exceptions.length > 0 };\n",
+        "input": {
+          "erp": "{{steps.settings.result.erp}}",
+          "erp_raw": "{{steps.erp_list_gl_transactions}}",
+          "source_lines": "{{steps.normalize_bank.result.lines}}",
+          "window_days": "{{steps.settings.result.window_days}}",
+          "source": "{{steps.settings.result.source}}",
+          "account": "{{steps.settings.result.account_label}}",
+          "currency": "{{steps.settings.result.currency}}",
+          "owner": "{{steps.settings.result.owner}}",
+          "period": "{{steps.period.result.period}}"
+        }
+      }
+    },
+    {
+      "id": "ensure_folder",
+      "type": "data_table",
+      "name": "Ensure the Finance folder",
+      "config": {
+        "operation": "ensureFolder",
+        "folderName": "Finance"
+      }
+    },
+    {
+      "id": "table_recon_exceptions",
+      "type": "data_table",
+      "name": "Ensure the recon_exceptions table",
+      "config": {
+        "operation": "ensureTable",
+        "folderId": "{{steps.ensure_folder.folderId}}",
+        "name": "recon_exceptions",
+        "description": "Unmatched or suspect items from any reconciliation.",
+        "columns": [
+          {
+            "name": "exception_key",
+            "type": "text"
+          },
+          {
+            "name": "period",
+            "type": "text"
+          },
+          {
+            "name": "source",
+            "type": "text"
+          },
+          {
+            "name": "account",
+            "type": "text"
+          },
+          {
+            "name": "txn_date",
+            "type": "date"
+          },
+          {
+            "name": "amount",
+            "type": "number"
+          },
+          {
+            "name": "currency",
+            "type": "text"
+          },
+          {
+            "name": "description",
+            "type": "text"
+          },
+          {
+            "name": "reason",
+            "type": "text"
+          },
+          {
+            "name": "suggested_action",
+            "type": "text"
+          },
+          {
+            "name": "status",
+            "type": "text"
+          },
+          {
+            "name": "owner",
+            "type": "text"
+          },
+          {
+            "name": "resolved_at",
+            "type": "date"
+          }
+        ]
+      }
+    },
+    {
+      "id": "table_recon_runs",
+      "type": "data_table",
+      "name": "Ensure the recon_runs table",
+      "config": {
+        "operation": "ensureTable",
+        "folderId": "{{steps.ensure_folder.folderId}}",
+        "name": "recon_runs",
+        "description": "One row per reconciliation run, for the reconciliation dashboard.",
+        "columns": [
+          {
+            "name": "run_key",
+            "type": "text"
+          },
+          {
+            "name": "period",
+            "type": "text"
+          },
+          {
+            "name": "source",
+            "type": "text"
+          },
+          {
+            "name": "account",
+            "type": "text"
+          },
+          {
+            "name": "source_balance",
+            "type": "number"
+          },
+          {
+            "name": "erp_balance",
+            "type": "number"
+          },
+          {
+            "name": "difference",
+            "type": "number"
+          },
+          {
+            "name": "matched_count",
+            "type": "number"
+          },
+          {
+            "name": "unmatched_count",
+            "type": "number"
+          },
+          {
+            "name": "run_at",
+            "type": "date"
+          }
+        ]
+      }
+    },
+    {
+      "id": "save_exceptions",
+      "type": "data_table",
+      "name": "Log unmatched items to recon_exceptions",
+      "config": {
+        "operation": "upsertMany",
+        "tableId": "{{steps.table_recon_exceptions.tableId}}",
+        "matchKey": "exception_key",
+        "rows": "{{steps.match.result.exceptions}}"
+      }
+    },
+    {
+      "id": "save_run",
+      "type": "data_table",
+      "name": "Log the reconciliation result to recon_runs",
+      "config": {
+        "operation": "upsertMany",
+        "tableId": "{{steps.table_recon_runs.tableId}}",
+        "matchKey": "run_key",
+        "rows": "{{steps.match.result.run_rows}}"
+      }
+    },
+    {
+      "id": "post_summary",
+      "type": "slack",
+      "action": "slack.sendMessage",
+      "name": "Post the reconciliation summary",
+      "config": {
+        "action": "send_message",
+        "channel": "{{steps.settings.result.slack_channel}}",
+        "text": "{{steps.settings.result.account_label}} reconciliation for {{steps.period.result.period}}: {{steps.match.result.matched}} matched, {{steps.match.result.unmatched}} exceptions, difference {{steps.match.result.difference}} {{steps.settings.result.currency}}. Review open items in recon_exceptions."
+      }
+    }
+  ],
+  "settings": {
+    "stages": [
+      {
+        "id": "stage_1",
+        "title": "Load settings and the period",
+        "description": "Read the account settings and work out the month to reconcile.",
+        "blockIds": [
+          "settings",
+          "period"
+        ]
+      },
+      {
+        "id": "stage_2",
+        "title": "Get the bank or card side",
+        "description": "Pull posted transactions from Plaid and normalize them.",
+        "blockIds": [
+          "bank_list_transactions",
+          "normalize_bank"
+        ]
+      },
+      {
+        "id": "stage_3",
+        "title": "Get the ERP side",
+        "description": "Pull the same account's transactions from the ERP.",
+        "blockIds": [
+          "erp_list_gl_transactions"
+        ]
+      },
+      {
+        "id": "stage_4",
+        "title": "Match transactions",
+        "description": "Match by reference, amount and date, a date window, then many-to-one.",
+        "blockIds": [
+          "match"
+        ]
+      },
+      {
+        "id": "stage_5",
+        "title": "Record exceptions",
+        "description": "Log unmatched items and the run result to data tables.",
+        "blockIds": [
+          "ensure_folder",
+          "table_recon_exceptions",
+          "table_recon_runs",
+          "save_exceptions",
+          "save_run"
+        ]
+      },
+      {
+        "id": "stage_6",
+        "title": "Report",
+        "description": "Post the result to Slack.",
+        "blockIds": [
+          "post_summary"
+        ]
+      }
+    ]
+  },
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "today": {
+        "type": "string",
+        "description": "Optional YYYY-MM-DD to run as if it were that date (for re-runs and tests)."
+      }
+    }
+  }
+}
