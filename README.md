@@ -55,18 +55,6 @@ claude plugin validate --strict --profile directory .
 claude --plugin-dir .
 ```
 
-## Submit to Anthropic
-
-Open [Anthropic's developer portal](https://claude.ai/directory/manage), choose **Submit new → Plugin bundle**, and use:
-
-- Repository: `loopfour/loopfour-plugin`
-- Plugin path: leave blank (the plugin is at the repository root)
-- Branch: `main`
-
-Run the portal's **Validate** step before submitting. A private repository also requires your connected GitHub account to have write access, the Claude GitHub App to have repository access, and consent to upload the source for review. The repository must be public before the directory listing can go live. See [Anthropic's submission instructions](https://claude.com/docs/plugins/submit).
-
-The remote Loopfour MCP server needs its own connector submission if it is not already listed. Publishing this repository does not submit either listing automatically.
-
 ## License
 
 MIT. See `LICENSE`.
