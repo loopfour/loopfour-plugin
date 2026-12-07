@@ -1,0 +1,25 @@
+{
+  "name": "loopfour",
+  "version": "0.2.3",
+  "description": "Build, run and monitor Loopfour finance workflows from Claude: month-end close, reconciliation, collections, cash application, reporting, SaaS metrics and ASC 606, with templates for QuickBooks, Xero and other ERPs.",
+  "author": {
+    "name": "Loopfour",
+    "url": "https://loopfour.ai"
+  },
+  "homepage": "https://loopfour.ai",
+  "repository": "https://github.com/loopfour/loopfour-plugin",
+  "icon": "./.claude-plugin/icon.png",
+  "license": "MIT",
+  "privacyPolicyUrl": "https://loopfour.ai/privacy",
+  "keywords": [
+    "workflows",
+    "automation",
+    "finance",
+    "accounting",
+    "month-end-close",
+    "reconciliation",
+    "revenue-recognition",
+    "saas-metrics",
+    "dashboards"
+  ]
+}
